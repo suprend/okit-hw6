@@ -33,6 +33,48 @@ class TestServerlessClientIntegrationData:
         assert post.call_args.kwargs.get("verify", True) is True
         reply.raise_for_status.assert_called_once_with()
 
+    @pytest.mark.parametrize("os_name, count_flag", [("nt", "/n"), ("posix", "-c")])
+    def test_ping_uses_icmp_with_timeout_and_no_shell(
+        self, os_name, count_flag, tmp_path, monkeypatch
+    ):
+        api = ApiClient("https://example.test:9443")
+        module = "ru.hse.client.ApiClient"
+        posix_ping = tmp_path / "ping"
+        if os_name == "nt":
+            executable = tmp_path / "System32" / "PING.EXE"
+            executable.parent.mkdir()
+            executable.touch()
+            monkeypatch.setenv("SystemRoot", str(tmp_path))
+        else:
+            executable = posix_ping
+        with (
+            mock.patch(f"{module}.which", return_value=str(posix_ping)) as lookup,
+            mock.patch(f"{module}.OS_NAME", os_name),
+            mock.patch(
+                f"{module}.run",
+                side_effect=[mock.Mock(returncode=1), mock.Mock(returncode=0)],
+            ) as ping,
+        ):
+            assert api.ping("127.0.0.1", 2)
+
+        if os_name == "nt":
+            lookup.assert_not_called()
+        else:
+            lookup.assert_called_once_with("ping")
+        assert ping.call_count == 2
+        for call in ping.call_args_list:
+            assert call.args[0] == [str(executable), count_flag, "1", "127.0.0.1"]
+            assert call.kwargs["shell"] is False
+            assert call.kwargs["timeout"] > 0
+
+    @pytest.mark.parametrize("host", ["/t", "fe80::1%bad\0scope"])
+    def test_ping_rejects_an_argument_that_is_not_a_host(self, host):
+        api = ApiClient("https://example.test")
+        with mock.patch("ru.hse.client.ApiClient.run") as ping:
+            assert api.ping(host, 1) is False
+
+        ping.assert_not_called()
+
     def test_client_get_balance_correct_success(self):
         # arrange
         correct_login = "someLogin"

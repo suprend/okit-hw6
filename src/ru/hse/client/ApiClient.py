@@ -1,5 +1,10 @@
-import socket
-from urllib.parse import urlsplit
+import re
+from ipaddress import ip_address
+from os import getenv
+from os import name as OS_NAME
+from pathlib import Path
+from shutil import which
+from subprocess import DEVNULL, TimeoutExpired, run  # nosec B404
 
 import requests
 
@@ -9,6 +14,55 @@ from ru.hse.OperationResponse import OperationResponse
 
 _CONNECT_TIMEOUT = 3.05
 _READ_TIMEOUT = 10.0
+_PING_TIMEOUT = 3.0
+_DNS_LABEL = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.IGNORECASE | re.ASCII
+)
+
+
+def _ping_target(host: str) -> str | None:
+    if "\0" in host:
+        return None
+    try:
+        return str(ip_address(host))
+    except ValueError:
+        try:
+            name = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return None
+    dns_name = name.removesuffix(".")
+    if len(dns_name) <= 253 and all(
+        _DNS_LABEL.fullmatch(label) for label in dns_name.split(".")
+    ):
+        return name
+    return None
+
+
+def _ping_program() -> Path | None:
+    if OS_NAME == "nt":
+        system_root = getenv("SystemRoot")
+        if system_root is None:
+            return None
+        program = Path(system_root) / "System32" / "PING.EXE"
+        return program if program.is_absolute() and program.is_file() else None
+    program = which("ping")
+    return Path(program).resolve() if program else None
+
+
+def _ping_once(command: list[str]) -> bool:
+    try:
+        result = run(  # nosec B603
+            command,
+            shell=False,
+            stdin=DEVNULL,
+            stdout=DEVNULL,
+            stderr=DEVNULL,
+            timeout=_PING_TIMEOUT,
+            check=False,
+        )
+    except (OSError, TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
 class ApiClient(IAccountDataSource, IAuthorizationSource):
@@ -61,19 +115,15 @@ class ApiClient(IAccountDataSource, IAuthorizationSource):
         return self._post("/register", {"login": login, "password": password})
 
     def ping(self, host: str, retry_count: int) -> bool:
-        """Check TCP reachability on the API port, with at least one attempt."""
-        try:
-            url = urlsplit(self.connection_uri)
-            port = url.port or (443 if url.scheme == "https" else 80)
-        except ValueError:
+        target = _ping_target(host)
+        if target is None:
             return False
-        for _ in range(max(1, retry_count)):
-            try:
-                with socket.create_connection((host, port), timeout=_CONNECT_TIMEOUT):
-                    return True
-            except OSError:
-                continue
-        return False
+        executable = _ping_program()
+        if executable is None:
+            return False
+        count_flag = "/n" if OS_NAME == "nt" else "-c"
+        command = [str(executable), count_flag, "1", target]
+        return any(_ping_once(command) for _ in range(max(1, retry_count)))
 
     def login(self, login: str, password: str) -> OperationResponse:
         return self._post("/login", {"login": login, "password": password})
